@@ -2176,8 +2176,47 @@ class Popup:
             pass
 
 
+MUTEX_NAME = "Local\\PoEFlipper.SingleInstance"
+
+
+class SingleInstance:
+    """Named mutex held for the life of the process.  Windows frees it when
+    the process dies, however it dies, so there is no stale lock to clean up.
+    It covers every copy of the app in the user's session, whatever folder
+    it runs from: they would fight over the hotkey anyway."""
+
+    def __init__(self, name=MUTEX_NAME):
+        self.name = name
+        self._handle = None
+
+    def acquire(self):
+        """False if another instance already holds the mutex."""
+        ERROR_ACCESS_DENIED = 5      # held by an instance run as admin
+        ERROR_ALREADY_EXISTS = 183
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.restype = ctypes.c_void_p
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                   ctypes.c_wchar_p]
+        handle = k.CreateMutexW(None, False, self.name)
+        err = ctypes.get_last_error()
+        if not handle:
+            # any other failure must not keep the app from starting
+            return err != ERROR_ACCESS_DENIED
+        self._handle = handle
+        if err == ERROR_ALREADY_EXISTS:
+            self.release()
+            return False
+        return True
+
+    def release(self):
+        if self._handle:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+            self._handle = None
+
+
 class App:
-    def __init__(self):
+    def __init__(self, instance=None):
+        self.instance = instance
         self.root = tk.Tk()
         self.root.withdraw()
         self.q = queue.Queue()
@@ -2203,6 +2242,9 @@ class App:
             self.icon.stop()
         if self._restart:
             import subprocess
+            # let go first, or the new process would see us and exit
+            if self.instance:
+                self.instance.release()
             subprocess.Popen([sys.executable, str(APP_DIR / "flipper.py")],
                              cwd=str(APP_DIR))
 
@@ -2250,8 +2292,8 @@ class App:
                 break
             time.sleep(1)
         if not registered:
-            log(f"RegisterHotKey {self.hotkey} failed — another instance is "
-                "likely running (or the combo is taken); exiting this one")
+            log(f"RegisterHotKey {self.hotkey} failed — the combo is taken "
+                "by another program (or a flipper older than 1.0.25); exiting")
             self.q.put(("exit", None))
             return
         msg = wintypes.MSG()
@@ -2467,7 +2509,11 @@ def main():
         if args.buy:
             run_buy_test(args.test, args.buy)
         return
-    App().run()
+    instance = SingleInstance()
+    if not instance.acquire():
+        log("flipper is already running — exiting this second instance")
+        return
+    App(instance).run()
 
 
 if __name__ == "__main__":
