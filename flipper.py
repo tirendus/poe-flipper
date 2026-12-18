@@ -155,6 +155,9 @@ def apply_config():
         FILL_VERIFY = bool(cfg.get("fill_verify", FILL_VERIFY))
     except (TypeError, ValueError):
         log("invalid tuning values in flipper_config.json — using defaults")
+STRAND_LIMIT = 0.10     # a sell row leaving this share of the stock (or
+                        # more) unlisted gets replaced by a fuller ratio;
+                        # below it the simple ratio stays (35 of 37 at 16:5)
 WASTE_WEIGHT = 60.0     # penalty for leftover stock (fraction of N)
 ERR_WEIGHT = 100.0      # penalty for deviating from target price
 DENOM_WEIGHT = 1.5      # preference for simple denominators, normalized by
@@ -755,9 +758,11 @@ def simplest_between(lo, hi):
     return (w, d)
 
 
-def _simplest_row(n, lo, hi):
+def _simplest_row(n, lo, hi, fill_stock=False):
     """Coarse ladder row from the simplest fraction near the band's
-    aggressive edge (within 3% of the level being beaten)."""
+    aggressive edge (within 3% of the level being beaten).  fill_stock:
+    n is a stack of items to get rid of (selling), so a row that leaves a
+    large part of it unlisted is swapped for a fuller one."""
     if hi is None:
         return None
     band_lo = max(lo, hi * 0.97) if lo is not None else hi * 0.97
@@ -770,8 +775,47 @@ def _simplest_row(n, lo, hi):
     used = (n // d) * d
     if used <= 0:
         return None
-    return {"w": w, "d": d, "price": w / d, "used": used,
-            "left": n - used, "want_total": w * (used // d)}
+    row = {"w": w, "d": d, "price": w / d, "used": used,
+           "left": n - used, "want_total": w * (used // d)}
+    if fill_stock and row["left"] >= STRAND_LIMIT * n:
+        return _fuller_row(n, lo, hi, row)
+    return row
+
+
+def _fuller_row(n, lo, hi, row):
+    """Replacement for a simplest-fraction row that strands stock.
+
+    The simplest fraction within 3% of a level ignores the quantity: 10
+    items against a 1.60 level came out as 11:7 — list 7, leave 3 — because
+    7 is the smallest have-side that fits the 3% band.  Prefer, in order:
+    - the simplest ratio in that same 3% band whose have-side divides the
+      stack evenly (120 against 1.10 -> 13:12, nothing left);
+    - when the stack is too small to price that finely, the in-band ratio
+      that brings in the most currency — for a whole-stack fit that is one
+      currency unit under the level's total (16 for 10 -> 15 for 10, 3:2).
+    Have-sides stay under the cap snap_ratio uses for coarse rows, so a
+    big stack never gets a precise-but-ugly all-or-nothing ratio
+    (256:193); it keeps `row` instead.
+    Returns `row` itself when nothing brings in more than it does."""
+    hi_s = hi * (1 - 1e-9)                    # same float shave as
+    lo_s = lo * (1 + 1e-9) if lo else 0.0     # simplest_between
+    near = max(lo_s, hi * 0.97)
+    dmax = min(n, max(MAX_DENOM, math.ceil(3 / hi)))
+    best = None
+    for d in range(1, dmax + 1):
+        w = math.ceil(hi_s * d) - 1           # largest w with w/d < hi
+        if w < 1 or w / d <= lo_s or math.gcd(w, d) != 1:
+            continue                          # reducible: seen at d/gcd
+        used = (n // d) * d
+        cand = {"w": w, "d": d, "price": w / d, "used": used,
+                "left": n - used, "want_total": w * (used // d)}
+        if not cand["left"] and cand["price"] > near:
+            return cand
+        if best is None or cand["want_total"] > best["want_total"]:
+            best = cand
+    if best is not None and best["want_total"] > row["want_total"]:
+        return best
+    return row
 
 
 def _forced_step(lvl, n, lo, hi):
@@ -861,9 +905,10 @@ def _dead_market_rows(avail, market, n):
     return rows, note
 
 
-def strategy_rows(levels, n, verb, queue_in_want=False):
+def strategy_rows(levels, n, verb, queue_in_want=False, fill_stock=False):
     """Ladder targets snapped to divisible ratios for quantity `n`, each in
-    a simple-ratio and a finer-ratio variant, deduped."""
+    a simple-ratio and a finer-ratio variant, deduped.  fill_stock: see
+    _simplest_row (set when selling; a buy budget may stay partly unspent)."""
     targets, cls = _ladder_targets(levels, verb, queue_in_want)
     if cls is None:
         return [], None
@@ -874,7 +919,7 @@ def strategy_rows(levels, n, verb, queue_in_want=False):
             if not fine:
                 s = _forced_step(lvl, n, lo, hi)
                 if s is None:
-                    s = _simplest_row(n, lo, hi)
+                    s = _simplest_row(n, lo, hi, fill_stock)
                 if s is None:
                     s = snap_ratio(t, n, lo=lo, hi=hi, denom_weight=dweight,
                                    dmax_cap=dcap)
@@ -908,7 +953,8 @@ def build_suggestions(data, n):
     best_bid = avail[0]["price"] if avail else None
 
     if comp:
-        out["rows"], cls = strategy_rows(comp, n, "Undercut")
+        out["rows"], cls = strategy_rows(comp, n, "Undercut",
+                                         fill_stock=True)
         note = _wall_note(cls)
         if note:
             out["notes"].append(note)
@@ -2505,6 +2551,10 @@ def main():
         print("saved dump_tables.png / dump_want.png / dump_have.png")
         return
     if args.test:
+        # offline replay: must not overwrite the live last_capture.png /
+        # last_ocr.txt / debug/ files with crops of the test image
+        global DEBUG_SAVE
+        DEBUG_SAVE = False
         run_test(args.test, args.qty)
         if args.buy:
             run_buy_test(args.test, args.buy)

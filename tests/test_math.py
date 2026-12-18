@@ -116,6 +116,15 @@ TATTOO = {      # v1.0.7: buy queue counts in fulfillable trades, not chaos
     "want_name": "Tattoo", "have_name": "Chaos",
 }
 
+ESSENCE = {     # v1.0.26: 10 items vs 1.60 came out 11:7 (list 7, strand 3)
+    "market": None, "unparsed": 0,
+    "available": [L(1, 1, 49), L(1, 2.4, 10), L(1, 2.5, 59), L(1, 2.6, 8),
+                  L(1, 3, 10), L(1, 3, 2, True)],
+    "competing": [L(1.6, 1, 80), L(1.8, 1, 10), L(1.9, 1, 10), L(2, 1, 525),
+                  L(2.22, 1, 9), L(2.22, 1, 85, True)],
+    "want_name": "Chaos", "have_name": "Essence",
+}
+
 
 def coarse(rows):
     return [(s["w"], s["d"]) for _l, s in rows if not s.get("fine")]
@@ -206,6 +215,37 @@ class TestLadders(unittest.TestCase):
         self.assertGreaterEqual(len(coarse(rows)), 5)
         first = rows[0][1]
         self.assertEqual((first["w"], first["d"]), (3, 26))
+
+    def test_small_stack_sells_whole(self):
+        # 10 essences under a 1.60 level is 15 for 10 — the whole stack,
+        # one chaos under the level's total — not 11:7 with 3 left over
+        rows = build_suggestions(ESSENCE, 10)["rows"]
+        first = rows[0][1]
+        self.assertEqual((first["used"], first["want_total"], first["left"]),
+                         (10, 15, 0))
+        self.assertEqual(coarse(rows)[:2], [(3, 2), (17, 10)])
+        # every row still fronts its level without tying it or the one above
+        levels = [e["price"] for e in ESSENCE["competing"]]
+        self.assertLess(first["price"], levels[0])
+        second = rows[1][1]
+        self.assertTrue(levels[0] < second["price"] < levels[1])
+        # a row is only swapped for one that brings in more
+        for n in range(2, 61):
+            for _l, s in build_suggestions(ESSENCE, n)["rows"]:
+                self.assertLessEqual(s["used"], n)
+                self.assertEqual(s["used"] + s["left"], n)
+                self.assertEqual(s["want_total"] * s["d"],
+                                 s["used"] * s["w"])
+
+    def test_big_stack_keeps_simple_ratio(self):
+        # the stranding swap must not hand big stacks an all-or-nothing
+        # W:n ratio (256:193) or disturb rows that leave only a sliver
+        rows = build_suggestions(DECKS_HEALTHY, 193)["rows"]
+        self.assertIn((7, 6), coarse(rows))             # 192 listed, 1 left
+        self.assertTrue(all(d <= 60 for _w, d in coarse(rows)))
+        # buying with a budget is untouched: unspent currency is not stock
+        buy = build_buy_suggestions(DECKS_HEALTHY, 50)["rows"]
+        self.assertIn((12, 11), coarse(buy))
 
     def test_healthy_deck_flip(self):
         sugg = build_buy_suggestions(DECKS_HEALTHY, 193)
